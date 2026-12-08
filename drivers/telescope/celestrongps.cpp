@@ -2062,7 +2062,12 @@ bool CelestronGPS::SetTrackMode(uint8_t mode)
     CELESTRON_TRACK_RATE rate;
 
     if (mode == TRACK_CUSTOM)
+    {
+        // during a GoTo the rates would interrupt the slew, tracking starts when it completes
+        if (TrackState == SCOPE_SLEWING)
+            return true;
         return startCustomTracking();
+    }
 
     switch (fwInfo.celestronTrackMode)
     {
@@ -2139,6 +2144,8 @@ bool CelestronGPS::startCustomTracking()
         return false;
 
     customTrackingActive = true;
+    // also when called at the end of a slew or on unpark, not only from TELESCOPE_TRACK_STATE
+    TrackState = SCOPE_TRACKING;
     LOGF_DEBUG("Custom tracking at axis rates %.4f, %.4f arcsec/s.", TrackRateNP[AXIS_RA].getValue(),
                TrackRateNP[AXIS_DE].getValue());
     return true;

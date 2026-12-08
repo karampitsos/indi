@@ -74,7 +74,7 @@ Rates can be changed while tracking. As for every INDI mount, the base driver re
 the sign of a rate while tracking; switch tracking off, set the new rates and switch it on again.
 
 Abort, GoTo and Park stop the custom rates. After a GoTo, tracking resumes at the custom rates
-that are set.
+that are set. Selecting Custom during a GoTo takes effect when the slew completes.
 
 ## Simulation
 
