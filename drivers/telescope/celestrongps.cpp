@@ -139,7 +139,7 @@ bool CelestronGPS::initProperties()
     SimTrackModeSP[0].fill("MODE_ALTAZ", "Alt Az", ISS_OFF);
     SimTrackModeSP[1].fill("MODE_EQ_N", "EQ N", ISS_ON);
     SimTrackModeSP[2].fill("MODE_EQ_S", "EQ S", ISS_OFF);
-    SimTrackModeSP.fill(getDeviceName(), "SIM_CELESTRON_TRACK_MODE", "Sim Track Mode", OPTIONS_TAB, IP_RW, ISR_1OFMANY, 0,
+    SimTrackModeSP.fill(getDeviceName(), "SIM_CELESTRON_TRACK_MODE", "Sim Track Mode", "Simulation", IP_RW, ISR_1OFMANY, 0,
                         IPS_IDLE);
 
     // INDI track modes are sidereal, solar and lunar
@@ -148,10 +148,11 @@ bool CelestronGPS::initProperties()
     AddTrackMode("TRACK_LUNAR", "Lunar");
     AddTrackMode("TRACK_CUSTOM", "Custom");
 
-    // Custom track rates are signed motor (axis) rates: RA/Az motor and Dec/Alt motor.
-    // The limits are what the variable rate command can carry.
+    // Custom track rates are signed axis rates: RA/Az axis and Dec/Alt axis.
+    // The limits are what the variable rate command can carry. The defaults depend on the mount
+    // type and are set when connecting.
     TrackRateNP[AXIS_RA].fill("TRACK_RATE_RA", "RA/Az axis (arcsecs/s)", "%.6f", -CELESTRON_MAX_CUSTOM_RATE,
-                              CELESTRON_MAX_CUSTOM_RATE, 0.000001, 0);
+                              CELESTRON_MAX_CUSTOM_RATE, 0.000001, TRACKRATE_SIDEREAL);
     TrackRateNP[AXIS_DE].fill("TRACK_RATE_DE", "DE/Alt axis (arcsecs/s)", "%.6f", -CELESTRON_MAX_CUSTOM_RATE,
                               CELESTRON_MAX_CUSTOM_RATE, 0.000001, 0);
 
@@ -391,6 +392,15 @@ bool CelestronGPS::updateProperties()
         //     TrackModeSP[TRACK_SIDEREAL].setState(ISS_ON);
         //     LOG_WARN("Mount firmware does not support track mode.");
         // }
+
+        // Default custom rates: an equatorial mount tracks the stars, the Alt-Az axes stand still.
+        // Only when the mount type changes, so rates set or loaded from the config are kept.
+        if (fwInfo.celestronTrackMode != trackRateDefaultsMode)
+        {
+            trackRateDefaultsMode = fwInfo.celestronTrackMode;
+            TrackRateNP[AXIS_RA].setValue(trackRateDefaultsMode == CTM_ALTAZ ? 0 : TRACKRATE_SIDEREAL);
+            TrackRateNP[AXIS_DE].setValue(0);
+        }
 
         SetTelescopeCapability(cap, 9);
 
@@ -1537,9 +1547,8 @@ void CelestronGPS::mountSim()
             }
             else if (customTrackingActive)
             {
-                // the RA axis tracks at the positive sidereal rate in the north, negative in the south
-                double direction = (fwInfo.celestronTrackMode == CTM_EQS) ? -1 : 1;
-                currentRA  = range24(currentRA + (TRACKRATE_SIDEREAL - direction * TrackRateNP[AXIS_RA].getValue()) * dt /
+                // +sidereal on the RA axis tracks the stars in both hemispheres
+                currentRA  = range24(currentRA + (TRACKRATE_SIDEREAL - TrackRateNP[AXIS_RA].getValue()) * dt /
                                      3600.0 / 15.0);
                 currentDEC = rangeDec(currentDEC + TrackRateNP[AXIS_DE].getValue() * dt / 3600.0);
             }
@@ -2131,7 +2140,15 @@ bool CelestronGPS::SetTrackRate(double raRate, double deRate)
     if (!customTrackingActive)
         return startCustomTracking();
 
-    return driver.set_custom_track_rate(raRate, deRate);
+    return setAxisRates(raRate, deRate);
+}
+
+// As in other INDI drivers +15.04 arcsec/s on the RA axis tracks the stars in both hemispheres,
+// in the south the RA motor turns the other way. Alt-Az rates go to the motors unchanged.
+bool CelestronGPS::setAxisRates(double raRate, double deRate)
+{
+    double raDirection = (fwInfo.celestronTrackMode == CTM_EQS) ? -1 : 1;
+    return driver.set_custom_track_rate(raDirection * raRate, deRate);
 }
 
 bool CelestronGPS::startCustomTracking()
@@ -2140,7 +2157,7 @@ bool CelestronGPS::startCustomTracking()
     if (!driver.set_track_mode(CTM_OFF))
         return false;
 
-    if (!driver.set_custom_track_rate(TrackRateNP[AXIS_RA].getValue(), TrackRateNP[AXIS_DE].getValue()))
+    if (!setAxisRates(TrackRateNP[AXIS_RA].getValue(), TrackRateNP[AXIS_DE].getValue()))
         return false;
 
     customTrackingActive = true;

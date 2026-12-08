@@ -162,7 +162,10 @@ class CelestronGPS : public INDI::Telescope, public INDI::GuiderInterface, publi
         // with the mount's own tracking switched off.
         bool startCustomTracking();
         bool stopCustomTracking();
+        bool setAxisRates(double raRate, double deRate);
         bool customTrackingActive {false};
+        // mount type the default TELESCOPE_TRACK_RATE values were set for
+        CELESTRON_TRACK_MODE trackRateDefaultsMode {CTM_OFF};
 
         // Simulated axis positions, the Alt-Az simulation integrates the custom rates on them
         double simAz {0}, simAlt {0};

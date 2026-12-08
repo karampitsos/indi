@@ -60,11 +60,17 @@ The rates are **axis rates**, not sky rates:
 | `TRACK_RATE_RA` | azimuth motor | RA motor |
 | `TRACK_RATE_DE` | altitude motor | Dec motor |
 
-The sign gives the motor direction. On an equatorial mount the RA motor does not add sidereal
-tracking on top: about +15.04 arcsec/s on an EQ North mount (−15.04 on EQ South) tracks the stars.
+On an Alt-Az mount the sign gives the motor direction. On an equatorial mount the RA axis does
+not add sidereal tracking on top: as in other INDI drivers, +15.04 arcsec/s tracks the stars in
+both hemispheres (the driver turns the RA motor the other way on EQ South).
+
+When connecting, the rates default to 15.04 and 0 arcsec/s on equatorial mounts, so Custom
+starts out tracking the stars, and to 0 and 0 on Alt-Az mounts, so the axes stand still. Rates
+loaded from the configuration replace the defaults.
 
 The limit is ±16383 arcsec/s (about 4.55°/s) per axis, which is what the mount's variable-rate
-command can carry.
+command can carry. The mount takes rates in steps of 0.25 arcsec/s, so for example 15.041 is
+sent as 15.0.
 
 While custom tracking is on, the mount's own tracking is off. Selecting Sidereal (or Solar or
 Lunar on equatorial mounts) gives tracking back to the mount. On Alt-Az mounts only Sidereal and
@@ -79,7 +85,7 @@ that are set. Selecting Custom during a GoTo takes effect when the slew complete
 ## Simulation
 
 Enable **Options › Simulation** before connecting. The simulated mount slews, tracks and parks,
-and moves its axes at the commanded rates in custom tracking. **Options › Sim Track Mode**
+and moves its axes at the commanded rates in custom tracking. **Simulation › Sim Track Mode**
 chooses whether it behaves as an Alt-Az, EQ North or EQ South mount; it takes effect when
 connecting.
 
