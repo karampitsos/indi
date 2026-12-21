@@ -29,6 +29,10 @@
 #include "indiproperty.h"
 #include <string>
 #include <mutex>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
 
 class TelescopeBridge : public IDeviceBridge
 {
@@ -138,6 +142,16 @@ class TelescopeBridge : public IDeviceBridge
 
         // Helper methods
         // These methods should be implemented by the AlpacaClient
+        // MoveAxis at a signed rate through custom tracking (see handleMoveAxis)
+        bool canMoveAxisAtRate() const;
+        double maxMoveAxisRate(int axis) const;
+        bool moveAxisAtRate(int axis, double rate);
+        void moveAxisWithMotion(int axis, double rate, bool &success);
+        void stopMoveAxis();
+        double restingTrackRate(int axis) const;
+        void sendCustomTrackRates(const double rates[2], bool trackingOn = true);
+        void sendTrackRates(double ra, double de);
+
         void requestNewNumber(const INDI::PropertyNumber &numberProperty);
         void requestNewSwitch(const INDI::PropertySwitch &switchProperty);
 
@@ -156,6 +170,27 @@ class TelescopeBridge : public IDeviceBridge
 
         void sendResponseStatus(httplib::Response &res, bool success,
                                 const std::string &errorMessage = "");
+
+        // ASCOM error numbers (Alpaca API Reference, "Alpaca Error Numbers")
+        static constexpr int ASCOM_NOT_IMPLEMENTED = 0x400;
+        static constexpr int ASCOM_INVALID_VALUE   = 0x401;
+        static constexpr int ASCOM_PARKED          = 0x408;
+        static constexpr int ASCOM_INVALID_OPERATION = 0x40B;
+
+        // An error with a specific ASCOM error number
+        void sendResponseError(httplib::Response &res, int errorNumber, const std::string &errorMessage);
+
+        // Whether the mount reports that it is parked
+        bool isParked() const;
+
+        // Whether the mount reports an Alt-Az mount type
+        bool isAltAzMount() const;
+
+        // RightAscensionRate and DeclinationRate: ASCOM's offsets from sidereal tracking, as custom tracking rates on
+        // an equatorial mount
+        bool canSetRaDecRates() const;
+        void raDecRateOffsets(double &raOffset, double &decOffset) const;
+        void setRaDecRateOffset(const httplib::Request &req, httplib::Response &res, bool ra);
 
 
         // Note: Implementation is split between telescope_bridge_base.cpp and telescope_bridge_handlers.cpp
@@ -176,4 +211,32 @@ class TelescopeBridge : public IDeviceBridge
 
         // Thread safety
         std::mutex m_Mutex;
+
+        // MoveAxis through custom tracking: the rate of each axis (deg/s, 0 = not moved; axis 0 = primary =
+        // TRACK_RATE_RA, axis 1 = secondary = TRACK_RATE_DE) and the tracking the mount had before, restored when
+        // both axes are back to 0.
+        mutable std::mutex m_MoveAxisMutex;
+        bool m_MoveAxisActive {false};
+        double m_MoveAxisRate[2] {0, 0};
+        bool m_SavedTracking {false};
+        int m_SavedTrackMode {-1};
+        bool m_SavedCustomMode {false};
+        double m_SavedTrackRate[2] {0, 0};
+
+        // MoveAxis rate updates go to the driver from a thread of their own, at most one at a time: a mount on a
+        // serial line takes tens of milliseconds for each, and a client can ask for them much faster. The thread
+        // waits RATE_MERGE_MS for the other axis of the same step, then until the driver has answered the previous
+        // update, and sends only the latest rates, if they differ from the current ones. Guarded by m_MoveAxisMutex.
+        static constexpr int RATE_MERGE_MS = 10;
+        static constexpr int RATE_ANSWER_TIMEOUT_MS = 2000;
+        void queueCustomTrackRates(const double rates[2]);
+        void rateSenderLoop();
+        std::condition_variable m_RateCV;
+        std::thread m_RateThread;
+        bool m_RateThreadStop {false};
+        bool m_RatePending {false};
+        double m_PendingRates[2] {0, 0};
+        std::atomic<bool> m_RateInFlight {false};
+        std::chrono::steady_clock::time_point m_RateSentAt;
+        unsigned long m_RateRequests {0}, m_RateUpdatesSent {0};
 };

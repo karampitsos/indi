@@ -48,6 +48,13 @@ TelescopeBridge::TelescopeBridge(INDI::BaseDevice device, int deviceNumber)
 
 TelescopeBridge::~TelescopeBridge()
 {
+    {
+        std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+        m_RateThreadStop = true;
+    }
+    m_RateCV.notify_all();
+    if (m_RateThread.joinable())
+        m_RateThread.join();
     DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_SESSION, "Destroyed telescope bridge for device %s",
                  m_Device.getDeviceName());
 }
@@ -110,17 +117,35 @@ void TelescopeBridge::handleRequest(const std::string &method, const httplib::Re
     else if (method == "declination")
         handleDeclination(req, res);
     else if (method == "declinationrate")
-        handleDeclinationRate(req, res);
+    {
+        // Alpaca reads with GET and sets with PUT
+        if (req.method == "PUT")
+            handleSetDeclinationRate(req, res);
+        else
+            handleDeclinationRate(req, res);
+    }
     else if (method == "rightascension")
         handleRightAscension(req, res);
     else if (method == "rightascensionrate")
-        handleRightAscensionRate(req, res);
+    {
+        // Alpaca reads with GET and sets with PUT
+        if (req.method == "PUT")
+            handleSetRightAscensionRate(req, res);
+        else
+            handleRightAscensionRate(req, res);
+    }
     else if (method == "sideofpier")
         handleSideOfPier(req, res);
     else if (method == "slewing")
         handleSlewing(req, res);
     else if (method == "tracking")
-        handleTracking(req, res);
+    {
+        // Alpaca reads with GET and sets with PUT
+        if (req.method == "PUT")
+            handleSetTracking(req, res);
+        else
+            handleTracking(req, res);
+    }
     else if (method == "atpark")
         handleAtPark(req, res);
     // Telescope-specific actions
@@ -279,6 +304,12 @@ void TelescopeBridge::updateProperty(INDI::Property property)
         }
         DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG, "Updated tracking rates: RA=%f, DEC=%f",
                      m_RightAscensionRate, m_DeclinationRate);
+        // The driver has answered a rate update: the next one may go
+        if (numberProperty.getState() != IPS_BUSY)
+        {
+            m_RateInFlight = false;
+            m_RateCV.notify_all();
+        }
     }
 }
 
@@ -350,6 +381,16 @@ void TelescopeBridge::sendResponseStatus(httplib::Response &res, bool success,
     {
         {"ErrorNumber", success ? 0 : 1},
         {"ErrorMessage", success ? "" : errorMessage}
+    };
+    res.set_content(response.dump(), "application/json");
+}
+
+void TelescopeBridge::sendResponseError(httplib::Response &res, int errorNumber, const std::string &errorMessage)
+{
+    json response =
+    {
+        {"ErrorNumber", errorNumber},
+        {"ErrorMessage", errorMessage}
     };
     res.set_content(response.dump(), "application/json");
 }
