@@ -110,17 +110,35 @@ void TelescopeBridge::handleRequest(const std::string &method, const httplib::Re
     else if (method == "declination")
         handleDeclination(req, res);
     else if (method == "declinationrate")
-        handleDeclinationRate(req, res);
+    {
+        // Alpaca reads with GET and sets with PUT
+        if (req.method == "PUT")
+            handleSetDeclinationRate(req, res);
+        else
+            handleDeclinationRate(req, res);
+    }
     else if (method == "rightascension")
         handleRightAscension(req, res);
     else if (method == "rightascensionrate")
-        handleRightAscensionRate(req, res);
+    {
+        // Alpaca reads with GET and sets with PUT
+        if (req.method == "PUT")
+            handleSetRightAscensionRate(req, res);
+        else
+            handleRightAscensionRate(req, res);
+    }
     else if (method == "sideofpier")
         handleSideOfPier(req, res);
     else if (method == "slewing")
         handleSlewing(req, res);
     else if (method == "tracking")
-        handleTracking(req, res);
+    {
+        // Alpaca reads with GET and sets with PUT
+        if (req.method == "PUT")
+            handleSetTracking(req, res);
+        else
+            handleTracking(req, res);
+    }
     else if (method == "atpark")
         handleAtPark(req, res);
     // Telescope-specific actions
