@@ -85,6 +85,12 @@ On an equatorial mount the custom rates are the RA and Dec axes' rates (`TRACKRA
 0 stands still). Drivers that steer an Alt-Az mount's axes with custom rates, such as Celestron GPS, take the azimuth
 rate in `TRACK_RATE_RA` and the altitude rate in `TRACK_RATE_DE`.
 
+`RightAscensionRate` and `DeclinationRate`, ASCOM's offsets from sidereal tracking, are custom tracking rates too, on
+an equatorial mount only: the RA axis turns at `TRACKRATE_SIDEREAL × (1 − RightAscensionRate)` arcsec/s (the offset
+is in seconds of RA per sidereal second), the Dec axis at `DeclinationRate` arcsec/s. Setting one selects custom
+tracking and leaves tracking on or off. On an Alt-Az mount `CanSetRightAscensionRate` and `CanSetDeclinationRate` are
+false, as its custom rates are the axes' rates.
+
 `Altitude`, `Azimuth`, `RightAscension` and `Declination` are the driver's last reported values, so they are as old
 as its polling period (often 1 s). Clients that steer with `MoveAxis` from these positions, such as a tracking
 loop, need a shorter `POLLING_PERIOD` on the driver.

@@ -145,7 +145,7 @@ class TelescopeBridge : public IDeviceBridge
         void moveAxisWithMotion(int axis, double rate, bool &success);
         void stopMoveAxis();
         double restingTrackRate(int axis) const;
-        void sendCustomTrackRates(const double rates[2]);
+        void sendCustomTrackRates(const double rates[2], bool trackingOn = true);
         void sendTrackRates(double ra, double de);
 
         void requestNewNumber(const INDI::PropertyNumber &numberProperty);
@@ -171,12 +171,22 @@ class TelescopeBridge : public IDeviceBridge
         static constexpr int ASCOM_NOT_IMPLEMENTED = 0x400;
         static constexpr int ASCOM_INVALID_VALUE   = 0x401;
         static constexpr int ASCOM_PARKED          = 0x408;
+        static constexpr int ASCOM_INVALID_OPERATION = 0x40B;
 
         // An error with a specific ASCOM error number
         void sendResponseError(httplib::Response &res, int errorNumber, const std::string &errorMessage);
 
         // Whether the mount reports that it is parked
         bool isParked() const;
+
+        // Whether the mount reports an Alt-Az mount type
+        bool isAltAzMount() const;
+
+        // RightAscensionRate and DeclinationRate: ASCOM's offsets from sidereal tracking, as custom tracking rates on
+        // an equatorial mount
+        bool canSetRaDecRates() const;
+        void raDecRateOffsets(double &raOffset, double &decOffset) const;
+        void setRaDecRateOffset(const httplib::Request &req, httplib::Response &res, bool ra);
 
 
         // Note: Implementation is split between telescope_bridge_base.cpp and telescope_bridge_handlers.cpp
@@ -201,7 +211,7 @@ class TelescopeBridge : public IDeviceBridge
         // MoveAxis through custom tracking: the rate of each axis (deg/s, 0 = not moved; axis 0 = primary =
         // TRACK_RATE_RA, axis 1 = secondary = TRACK_RATE_DE) and the tracking the mount had before, restored when
         // both axes are back to 0.
-        std::mutex m_MoveAxisMutex;
+        mutable std::mutex m_MoveAxisMutex;
         bool m_MoveAxisActive {false};
         double m_MoveAxisRate[2] {0, 0};
         bool m_SavedTracking {false};

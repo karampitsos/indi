@@ -229,13 +229,13 @@ void TelescopeBridge::handleCanSetTracking(const httplib::Request &req, httplib:
 void TelescopeBridge::handleCanSetRightAscensionRate(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
-    sendResponseValue(res, m_Device.getProperty("TELESCOPE_TRACK_RATE").isValid());
+    sendResponseValue(res, canSetRaDecRates());
 }
 
 void TelescopeBridge::handleCanSetDeclinationRate(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
-    sendResponseValue(res, m_Device.getProperty("TELESCOPE_TRACK_RATE").isValid());
+    sendResponseValue(res, canSetRaDecRates());
 }
 
 void TelescopeBridge::handleCanSlew(const httplib::Request &req, httplib::Response &res)
@@ -295,8 +295,9 @@ void TelescopeBridge::handleDeclination(const httplib::Request &req, httplib::Re
 void TelescopeBridge::handleDeclinationRate(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    sendResponseValue(res, m_DeclinationRate);
+    double raOffset, decOffset;
+    raDecRateOffsets(raOffset, decOffset);
+    sendResponseValue(res, decOffset);
 }
 
 void TelescopeBridge::handleRightAscension(const httplib::Request &req, httplib::Response &res)
@@ -309,8 +310,9 @@ void TelescopeBridge::handleRightAscension(const httplib::Request &req, httplib:
 void TelescopeBridge::handleRightAscensionRate(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    sendResponseValue(res, m_RightAscensionRate);
+    double raOffset, decOffset;
+    raDecRateOffsets(raOffset, decOffset);
+    sendResponseValue(res, raOffset);
 }
 
 void TelescopeBridge::handleSideOfPier(const httplib::Request &req, httplib::Response &res)
@@ -939,92 +941,12 @@ void TelescopeBridge::handleSetTracking(const httplib::Request &req, httplib::Re
 
 void TelescopeBridge::handleSetRightAscensionRate(const httplib::Request &req, httplib::Response &res)
 {
-    bool success = false;
-    try
-    {
-        // Parse form-urlencoded data from request body
-        std::map<std::string, std::string> formData;
-        DeviceManager::parseFormUrlEncodedBody(req.body, formData);
-
-        // Check if required parameters exist
-        if (formData.find("RightAscensionRate") == formData.end())
-        {
-            sendResponseStatus(res, false, "Missing RightAscensionRate parameter");
-            return;
-        }
-
-        // Convert RightAscensionRate value to double
-        double raRate = std::stod(formData["RightAscensionRate"]);
-
-        auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
-        if (trackRate)
-        {
-            INDI::PropertyNumber numberProperty(trackRate);
-            for (auto &num : numberProperty)
-            {
-                if (num.isNameMatch("TRACK_RATE_RA"))
-                    num.setValue(raRate);
-            }
-            // Request to send the rate to the device
-            requestNewNumber(numberProperty);
-
-            // Update the member variable
-            m_RightAscensionRate = raRate;
-            success = true;
-        }
-    }
-    catch (const std::exception &e)
-    {
-        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_ERROR, "Failed to parse SetRightAscensionRate request: %s",
-                     e.what());
-    }
-
-    sendResponseStatus(res, success, success ? "" : "Failed to set right ascension rate");
+    setRaDecRateOffset(req, res, true);
 }
 
 void TelescopeBridge::handleSetDeclinationRate(const httplib::Request &req, httplib::Response &res)
 {
-    bool success = false;
-    try
-    {
-        // Parse form-urlencoded data from request body
-        std::map<std::string, std::string> formData;
-        DeviceManager::parseFormUrlEncodedBody(req.body, formData);
-
-        // Check if required parameters exist
-        if (formData.find("DeclinationRate") == formData.end())
-        {
-            sendResponseStatus(res, false, "Missing DeclinationRate parameter");
-            return;
-        }
-
-        // Convert DeclinationRate value to double
-        double decRate = std::stod(formData["DeclinationRate"]);
-
-        auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
-        if (trackRate)
-        {
-            INDI::PropertyNumber numberProperty(trackRate);
-            for (auto &num : numberProperty)
-            {
-                if (num.isNameMatch("TRACK_RATE_DE"))
-                    num.setValue(decRate);
-            }
-            // Request to send the rate to the device
-            requestNewNumber(numberProperty);
-
-            // Update the member variable
-            m_DeclinationRate = decRate;
-            success = true;
-        }
-    }
-    catch (const std::exception &e)
-    {
-        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_ERROR, "Failed to parse SetDeclinationRate request: %s",
-                     e.what());
-    }
-
-    sendResponseStatus(res, success, success ? "" : "Failed to set declination rate");
+    setRaDecRateOffset(req, res, false);
 }
 
 // Equatorial System
@@ -1271,10 +1193,7 @@ double TelescopeBridge::restingTrackRate(int axis) const
         return m_SavedTrackRate[axis];
     // Tracking at a standard rate: an equatorial mount's RA axis turns at the sidereal rate. On an Alt-Az mount the
     // axes' tracking rates change with the position; the axis not moved stands still.
-    auto mountType = m_Device.getSwitch("TELESCOPE_MOUNT_TYPE");
-    auto onType = mountType ? mountType.findOnSwitch() : nullptr;
-    bool altAz = onType != nullptr && onType->isNameMatch("ALTAZ");
-    return (axis == 0 && !altAz) ? TRACKRATE_SIDEREAL : 0;
+    return (axis == 0 && !isAltAzMount()) ? TRACKRATE_SIDEREAL : 0;
 }
 
 void TelescopeBridge::sendTrackRates(double ra, double de)
@@ -1285,8 +1204,9 @@ void TelescopeBridge::sendTrackRates(double ra, double de)
     requestNewNumber(trackRate);
 }
 
-// Custom tracking at these rates (arcsec/s, RA then DE), with custom tracking mode and tracking switched on if needed
-void TelescopeBridge::sendCustomTrackRates(const double rates[2])
+// Custom tracking at these rates (arcsec/s, RA then DE), with custom tracking mode, and tracking switched on if needed
+// and trackingOn
+void TelescopeBridge::sendCustomTrackRates(const double rates[2], bool trackingOn)
 {
     auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
     auto trackMode = m_Device.getSwitch("TELESCOPE_TRACK_MODE");
@@ -1317,7 +1237,7 @@ void TelescopeBridge::sendCustomTrackRates(const double rates[2])
         custom->setState(ISS_ON);
         requestNewSwitch(trackMode);
     }
-    if (!tracking)
+    if (!tracking && trackingOn)
     {
         trackState.reset();
         trackState.findWidgetByName("TRACK_ON")->setState(ISS_ON);
@@ -1411,4 +1331,119 @@ bool TelescopeBridge::isParked() const
         return false;
     auto parked = park.findWidgetByName("PARK");
     return parked && parked->getState() == ISS_ON;
+}
+
+bool TelescopeBridge::isAltAzMount() const
+{
+    auto mountType = m_Device.getSwitch("TELESCOPE_MOUNT_TYPE");
+    auto onType = mountType ? mountType.findOnSwitch() : nullptr;
+    return onType != nullptr && onType->isNameMatch("ALTAZ");
+}
+
+// An Alt-Az mount's custom rates are its azimuth and altitude axes' rates, not RA and Dec rates
+bool TelescopeBridge::canSetRaDecRates() const
+{
+    return canMoveAxisAtRate() && !isAltAzMount();
+}
+
+// ASCOM's RightAscensionRate is the offset from sidereal tracking in seconds of RA per sidereal second, and
+// DeclinationRate in arcsec per second. With custom tracking, the RA axis turning at R arcsec/s (TRACKRATE_SIDEREAL
+// follows the stars) moves the pointing in RA by (TRACKRATE_SIDEREAL - R) / TRACKRATE_SIDEREAL seconds of RA per
+// sidereal second; the Dec axis's rate is the Dec offset. Otherwise both offsets are 0.
+void TelescopeBridge::raDecRateOffsets(double &raOffset, double &decOffset) const
+{
+    raOffset = decOffset = 0;
+    if (!canSetRaDecRates())
+        return;
+    bool custom;
+    double rates[2];
+    {
+        std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+        if (m_MoveAxisActive)
+        {
+            // The offsets that MoveAxis restores
+            custom = m_SavedCustomMode;
+            rates[0] = m_SavedTrackRate[0];
+            rates[1] = m_SavedTrackRate[1];
+        }
+        else
+        {
+            auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+            custom = m_Device.getSwitch("TELESCOPE_TRACK_MODE").findWidgetByName("TRACK_CUSTOM")->getState() == ISS_ON;
+            rates[0] = trackRate.findWidgetByName("TRACK_RATE_RA")->getValue();
+            rates[1] = trackRate.findWidgetByName("TRACK_RATE_DE")->getValue();
+        }
+    }
+    if (!custom)
+        return;
+    raOffset = (TRACKRATE_SIDEREAL - rates[0]) / TRACKRATE_SIDEREAL;
+    decOffset = rates[1];
+}
+
+void TelescopeBridge::setRaDecRateOffset(const httplib::Request &req, httplib::Response &res, bool ra)
+{
+    const char *name = ra ? "RightAscensionRate" : "DeclinationRate";
+    double offset;
+    try
+    {
+        std::map<std::string, std::string> formData;
+        DeviceManager::parseFormUrlEncodedBody(req.body, formData);
+        if (formData.find(name) == formData.end())
+        {
+            sendResponseError(res, ASCOM_INVALID_VALUE, std::string("Missing ") + name + " parameter");
+            return;
+        }
+        offset = std::stod(formData[name]);
+    }
+    catch (const std::exception &e)
+    {
+        sendResponseError(res, ASCOM_INVALID_VALUE, std::string("Invalid ") + name + " parameter");
+        return;
+    }
+
+    if (!canSetRaDecRates())
+    {
+        sendResponseError(res, ASCOM_NOT_IMPLEMENTED, std::string(name) +
+                          " needs an equatorial mount whose driver has custom tracking rates");
+        return;
+    }
+    if (!std::isfinite(offset))
+    {
+        sendResponseError(res, ASCOM_INVALID_VALUE, std::string("Invalid ") + name + " value");
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+    if (m_MoveAxisActive)
+    {
+        sendResponseError(res, ASCOM_INVALID_OPERATION, "MoveAxis is moving the axes");
+        return;
+    }
+
+    // The other axis keeps its offset
+    auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+    bool custom = m_Device.getSwitch("TELESCOPE_TRACK_MODE").findWidgetByName("TRACK_CUSTOM")->getState() == ISS_ON;
+    double rates[2] = {TRACKRATE_SIDEREAL, 0};
+    if (custom)
+    {
+        rates[0] = trackRate.findWidgetByName("TRACK_RATE_RA")->getValue();
+        rates[1] = trackRate.findWidgetByName("TRACK_RATE_DE")->getValue();
+    }
+    if (ra)
+        rates[0] = TRACKRATE_SIDEREAL * (1 - offset);
+    else
+        rates[1] = offset;
+
+    auto rate = trackRate.findWidgetByName(ra ? "TRACK_RATE_RA" : "TRACK_RATE_DE");
+    int axis = ra ? 0 : 1;
+    if (rates[axis] < rate->getMin() || rates[axis] > rate->getMax())
+    {
+        sendResponseError(res, ASCOM_INVALID_VALUE, std::string(name) + " " + std::to_string(offset) +
+                          " is outside the driver's custom tracking rates");
+        return;
+    }
+
+    // As custom tracking rates; tracking itself stays on or off, as ASCOM's offsets apply while tracking
+    sendCustomTrackRates(rates, false);
+    sendResponseStatus(res, true);
 }
