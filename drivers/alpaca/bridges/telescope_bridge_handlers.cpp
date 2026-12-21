@@ -1156,6 +1156,9 @@ void TelescopeBridge::handleSiteLongitude(const httplib::Request &req, httplib::
                 break;
             }
         }
+        // INDI longitudes run 0 to 360 degrees east, ASCOM's -180 to +180 degrees east
+        if (longitude > 180)
+            longitude -= 360;
         sendResponseValue(res, longitude);
     }
 }
