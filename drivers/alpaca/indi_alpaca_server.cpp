@@ -374,6 +374,9 @@ bool INDIAlpacaServer::startAlpacaServer()
 
     // Create HTTP server
     m_Server = std::make_unique<httplib::Server>();
+    // Answers go out in more than one write (headers, then body). Without TCP_NODELAY the second waits for the
+    // client's delayed acknowledgement, about 40 ms per request on Linux.
+    m_Server->set_tcp_nodelay(true);
 
     // Create discovery server
     int discoveryPort = static_cast<int>(DiscoverySettingsNP[0].getValue());
