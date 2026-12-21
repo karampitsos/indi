@@ -29,6 +29,10 @@
 #include "indiproperty.h"
 #include <string>
 #include <mutex>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
 
 class TelescopeBridge : public IDeviceBridge
 {
@@ -218,4 +222,21 @@ class TelescopeBridge : public IDeviceBridge
         int m_SavedTrackMode {-1};
         bool m_SavedCustomMode {false};
         double m_SavedTrackRate[2] {0, 0};
+
+        // MoveAxis rate updates go to the driver from a thread of their own, at most one at a time: a mount on a
+        // serial line takes tens of milliseconds for each, and a client can ask for them much faster. The thread
+        // waits RATE_MERGE_MS for the other axis of the same step, then until the driver has answered the previous
+        // update, and sends only the latest rates, if they differ from the current ones. Guarded by m_MoveAxisMutex.
+        static constexpr int RATE_MERGE_MS = 10;
+        static constexpr int RATE_ANSWER_TIMEOUT_MS = 2000;
+        void queueCustomTrackRates(const double rates[2]);
+        void rateSenderLoop();
+        std::condition_variable m_RateCV;
+        std::thread m_RateThread;
+        bool m_RateThreadStop {false};
+        bool m_RatePending {false};
+        double m_PendingRates[2] {0, 0};
+        std::atomic<bool> m_RateInFlight {false};
+        std::chrono::steady_clock::time_point m_RateSentAt;
+        unsigned long m_RateRequests {0}, m_RateUpdatesSent {0};
 };

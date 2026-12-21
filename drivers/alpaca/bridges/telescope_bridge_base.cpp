@@ -48,6 +48,13 @@ TelescopeBridge::TelescopeBridge(INDI::BaseDevice device, int deviceNumber)
 
 TelescopeBridge::~TelescopeBridge()
 {
+    {
+        std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+        m_RateThreadStop = true;
+    }
+    m_RateCV.notify_all();
+    if (m_RateThread.joinable())
+        m_RateThread.join();
     DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_SESSION, "Destroyed telescope bridge for device %s",
                  m_Device.getDeviceName());
 }
@@ -297,6 +304,12 @@ void TelescopeBridge::updateProperty(INDI::Property property)
         }
         DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG, "Updated tracking rates: RA=%f, DEC=%f",
                      m_RightAscensionRate, m_DeclinationRate);
+        // The driver has answered a rate update: the next one may go
+        if (numberProperty.getState() != IPS_BUSY)
+        {
+            m_RateInFlight = false;
+            m_RateCV.notify_all();
+        }
     }
 }
 

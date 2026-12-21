@@ -81,6 +81,13 @@ class DeviceManager
         void sendNewNumber(const INDI::PropertyNumber &numberProperty);
         void sendNewSwitch(const INDI::PropertySwitch &switchProperty);
 
+        // The lock request handlers and property updates run under, if it is free. For a bridge's own thread, which
+        // must not block on it: bridges are destroyed under it.
+        std::unique_lock<std::mutex> tryLock()
+        {
+            return std::unique_lock<std::mutex>(m_Mutex, std::try_to_lock);
+        }
+
     public:
         // Helper method to extract transaction IDs from request
         bool extractTransactionIDs(const httplib::Request &req, httplib::Response &res, int &clientTransactionID,

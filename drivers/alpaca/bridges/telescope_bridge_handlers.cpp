@@ -196,7 +196,8 @@ void TelescopeBridge::handleAltitude(const httplib::Request &req, httplib::Respo
 {
     INDI_UNUSED(req);
     std::lock_guard<std::mutex> lock(m_Mutex);
-    sendResponseValue(res, m_CurrentALT);
+    // Some drivers give altitudes below the horizon from 270 to 360 degrees
+    sendResponseValue(res, m_CurrentALT > 180 ? m_CurrentALT - 360 : m_CurrentALT);
 }
 
 void TelescopeBridge::handleAzimuth(const httplib::Request &req, httplib::Response &res)
@@ -276,7 +277,8 @@ void TelescopeBridge::handleCanSlewAsync(const httplib::Request &req, httplib::R
 void TelescopeBridge::handleCanSlewAltAzAsync(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
-    sendResponseValue(res, m_Device.getProperty("HORIZONTAL_COORD").isValid());
+    // SlewToAltAzAsync is not implemented
+    sendResponseValue(res, false);
 }
 
 void TelescopeBridge::handleCanSync(const httplib::Request &req, httplib::Response &res)
@@ -1283,13 +1285,86 @@ bool TelescopeBridge::moveAxisAtRate(int axis, double rate)
         rates[i] = m_MoveAxisRate[i] != 0 ? m_MoveAxisRate[i] * 3600.0 : restingTrackRate(i);
     DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG, "MoveAxis %d at %f deg/s: custom rates %f, %f arcsec/s",
                  axis, rate, rates[0], rates[1]);
-    sendCustomTrackRates(rates);
+    queueCustomTrackRates(rates);
     return true;
+}
+
+// Called with m_MoveAxisMutex held
+void TelescopeBridge::queueCustomTrackRates(const double rates[2])
+{
+    m_PendingRates[0] = rates[0];
+    m_PendingRates[1] = rates[1];
+    m_RatePending = true;
+    m_RateRequests++;
+    if (!m_RateThread.joinable())
+        m_RateThread = std::thread(&TelescopeBridge::rateSenderLoop, this);
+    m_RateCV.notify_all();
+}
+
+void TelescopeBridge::rateSenderLoop()
+{
+    using namespace std::chrono;
+    std::unique_lock<std::mutex> lock(m_MoveAxisMutex);
+    while (!m_RateThreadStop)
+    {
+        if (!m_RatePending)
+        {
+            m_RateCV.wait_for(lock, milliseconds(100));
+            continue;
+        }
+
+        // Let the other axis of the same step arrive, then let the driver answer the previous update
+        auto mergeUntil = steady_clock::now() + milliseconds(RATE_MERGE_MS);
+        while (!m_RateThreadStop && steady_clock::now() < mergeUntil)
+            m_RateCV.wait_until(lock, mergeUntil);
+        while (!m_RateThreadStop && m_RateInFlight &&
+                steady_clock::now() - m_RateSentAt < milliseconds(RATE_ANSWER_TIMEOUT_MS))
+            m_RateCV.wait_for(lock, milliseconds(5));
+
+        // Send under the DeviceManager's lock, like the request handlers, and take it first to keep the lock order
+        lock.unlock();
+        std::unique_lock<std::mutex> managerLock;
+        while (!m_RateThreadStop)
+        {
+            managerLock = DeviceManager::getInstance()->tryLock();
+            if (managerLock.owns_lock())
+                break;
+            std::this_thread::sleep_for(milliseconds(1));
+        }
+        lock.lock();
+        if (m_RateThreadStop || !m_RatePending || !m_MoveAxisActive)
+            continue;
+        m_RatePending = false;
+
+        // Nothing to send if the mount already tracks at these rates (also the rates last asked for, until the
+        // driver answers: a refusal puts the old ones back)
+        auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+        auto trackMode = m_Device.getSwitch("TELESCOPE_TRACK_MODE");
+        auto trackState = m_Device.getSwitch("TELESCOPE_TRACK_STATE");
+        if (trackRate.findWidgetByName("TRACK_RATE_RA")->getValue() == m_PendingRates[0] &&
+                trackRate.findWidgetByName("TRACK_RATE_DE")->getValue() == m_PendingRates[1] &&
+                trackMode.findWidgetByName("TRACK_CUSTOM")->getState() == ISS_ON &&
+                trackState.findWidgetByName("TRACK_ON")->getState() == ISS_ON)
+            continue;
+
+        if (m_RateInFlight)
+            DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_WARNING,
+                         "No answer to the last rate update in %d ms, sending the next one", RATE_ANSWER_TIMEOUT_MS);
+        sendCustomTrackRates(m_PendingRates);
+        m_RateInFlight = true;
+        m_RateSentAt = steady_clock::now();
+        m_RateUpdatesSent++;
+        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG,
+                     "Sent custom rates %f, %f arcsec/s (%lu MoveAxis, %lu rate updates so far)",
+                     m_PendingRates[0], m_PendingRates[1], m_RateRequests, m_RateUpdatesSent);
+    }
 }
 
 // Both axes back to 0: restore the tracking saved by the first MoveAxis. Called with m_MoveAxisMutex held.
 void TelescopeBridge::stopMoveAxis()
 {
+    // Rates not yet sent must not follow the restore
+    m_RatePending = false;
     m_MoveAxisActive = false;
     m_MoveAxisRate[0] = m_MoveAxisRate[1] = 0;
 
