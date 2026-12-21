@@ -377,6 +377,11 @@ bool CelestronGPS::updateProperties()
             IDSetSwitch(&CelestronTrackModeSP, nullptr);
         }
 
+        // A fork mount (CPC, NexStar, SE...) tracks in Alt-Az mode on its tripod and in an EQ mode on a wedge: report
+        // which, so that clients know the mount's axes are azimuth and altitude.
+        if (!fwInfo.isGem && fwInfo.Version != "Invalid")
+            setMountType(fwInfo.celestronTrackMode == CTM_ALTAZ ? MOUNT_ALTAZ : MOUNT_EQ_FORK);
+
         // JM 2025.09.19: Celestron Track Mode (EQ-N, EQ-S, ALTAZ) is not related
         // to TELESCOPE_HAS_TRACK_MODE which is about track *rates* like Lunar, Solar, Sidereal..etc
         // if (fwInfo.celestronTrackMode != CTM_ALTAZ)
