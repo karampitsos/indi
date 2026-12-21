@@ -372,6 +372,16 @@ void TelescopeBridge::sendResponseStatus(httplib::Response &res, bool success,
     res.set_content(response.dump(), "application/json");
 }
 
+void TelescopeBridge::sendResponseError(httplib::Response &res, int errorNumber, const std::string &errorMessage)
+{
+    json response =
+    {
+        {"ErrorNumber", errorNumber},
+        {"ErrorMessage", errorMessage}
+    };
+    res.set_content(response.dump(), "application/json");
+}
+
 // Explicit template instantiations for common types
 template void TelescopeBridge::sendResponse<std::string>(httplib::Response &res, const std::string &value, bool success,
         const std::string &errorMessage, int clientID, int serverID);

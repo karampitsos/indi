@@ -258,7 +258,7 @@ void TelescopeBridge::handleCanMoveAxis(const httplib::Request &req, httplib::Re
     }
     if (axis < 0 || axis > 2)
     {
-        sendResponseValue(res, false, false, "Invalid Axis value. Must be 0, 1 or 2");
+        sendResponseError(res, ASCOM_INVALID_VALUE, "Invalid Axis value. Must be 0, 1 or 2");
         return;
     }
     // The primary and secondary axes move with custom tracking rates or, failing that, with the motion switches
@@ -345,6 +345,15 @@ void TelescopeBridge::handleTracking(const httplib::Request &req, httplib::Respo
             return;
         }
     }
+    // The switch as last requested, until the driver answers: a Tracking write, or MoveAxis restoring tracking,
+    // shows at once, as ASCOM expects, and a driver that refuses it sets the switch back
+    auto trackState = m_Device.getSwitch("TELESCOPE_TRACK_STATE");
+    auto on = trackState ? trackState.findWidgetByName("TRACK_ON") : nullptr;
+    if (on)
+    {
+        sendResponseValue(res, on->getState() == ISS_ON);
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_Mutex);
     sendResponseValue(res, m_IsTracking);
 }
@@ -360,6 +369,11 @@ void TelescopeBridge::handleAtPark(const httplib::Request &req, httplib::Respons
 void TelescopeBridge::handleAbortSlew(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
+    if (isParked())
+    {
+        sendResponseError(res, ASCOM_PARKED, "The mount is parked");
+        return;
+    }
     // AbortSlew also stops MoveAxis. With custom tracking, stopping the axes restores the mount's tracking.
     {
         std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
@@ -604,7 +618,7 @@ void TelescopeBridge::handleMoveAxis(const httplib::Request &req, httplib::Respo
         // Check if required parameters exist
         if (formData.find("Axis") == formData.end() || formData.find("Rate") == formData.end())
         {
-            sendResponseStatus(res, false, "Missing Axis or Rate parameter");
+            sendResponseError(res, ASCOM_INVALID_VALUE, "Missing Axis or Rate parameter");
             return;
         }
 
@@ -615,14 +629,24 @@ void TelescopeBridge::handleMoveAxis(const httplib::Request &req, httplib::Respo
     catch (const std::exception &e)
     {
         DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_ERROR, "Failed to parse MoveAxis request: %s", e.what());
-        sendResponseStatus(res, false, "Invalid Axis or Rate parameter");
+        sendResponseError(res, ASCOM_INVALID_VALUE, "Invalid Axis or Rate parameter");
         return;
     }
 
+    // CanMoveAxis is false for the tertiary axis
+    if (axis == 2)
+    {
+        sendResponseError(res, ASCOM_NOT_IMPLEMENTED, "The tertiary axis can not be moved");
+        return;
+    }
     if (axis < 0 || axis > 1 || !std::isfinite(rate))
     {
-        sendResponseStatus(res, false, axis == 2 ? "The tertiary axis can not be moved" :
-                           "Invalid Axis or Rate value");
+        sendResponseError(res, ASCOM_INVALID_VALUE, "Invalid Axis or Rate value");
+        return;
+    }
+    if (isParked())
+    {
+        sendResponseError(res, ASCOM_PARKED, "The mount is parked");
         return;
     }
 
@@ -632,8 +656,8 @@ void TelescopeBridge::handleMoveAxis(const httplib::Request &req, httplib::Respo
         double limit = maxMoveAxisRate(axis);
         if (std::fabs(rate) > limit)
         {
-            sendResponseStatus(res, false, "Rate " + std::to_string(rate) + " deg/s is outside the axis rates (at most " +
-                               std::to_string(limit) + " deg/s)");
+            sendResponseError(res, ASCOM_INVALID_VALUE, "Rate " + std::to_string(rate) +
+                              " deg/s is outside the axis rates (at most " + std::to_string(limit) + " deg/s)");
             return;
         }
         bool success = moveAxisAtRate(axis, rate);
@@ -820,7 +844,7 @@ void TelescopeBridge::handleAxisRates(const httplib::Request &req, httplib::Resp
         auto axisIt = req.params.find("Axis");
         if (axisIt == req.params.end())
         {
-            sendResponseValue(res, json::array(), false, "Missing Axis parameter");
+            sendResponseError(res, ASCOM_INVALID_VALUE, "Missing Axis parameter");
             return;
         }
 
@@ -830,7 +854,7 @@ void TelescopeBridge::handleAxisRates(const httplib::Request &req, httplib::Resp
         // Validate axis value (0 = Primary/RA/AZ, 1 = Secondary/DEC/ALT, 2 = Tertiary)
         if (axis < 0 || axis > 2)
         {
-            sendResponseValue(res, json::array(), false, "Invalid Axis value. Must be 0 (Primary/RA/AZ), 1 (Secondary/DEC/ALT) or 2 (Tertiary)");
+            sendResponseError(res, ASCOM_INVALID_VALUE, "Invalid Axis value. Must be 0 (Primary/RA/AZ), 1 (Secondary/DEC/ALT) or 2 (Tertiary)");
             return;
         }
 
@@ -1375,4 +1399,13 @@ void TelescopeBridge::stopMoveAxis()
         requestNewSwitch(trackMode);
     }
     sendTrackRates(m_SavedTrackRate[0], m_SavedTrackRate[1]);
+}
+
+bool TelescopeBridge::isParked() const
+{
+    auto park = m_Device.getSwitch("TELESCOPE_PARK");
+    if (!park)
+        return false;
+    auto parked = park.findWidgetByName("PARK");
+    return parked && parked->getState() == ISS_ON;
 }

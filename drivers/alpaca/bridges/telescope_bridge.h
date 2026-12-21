@@ -167,6 +167,17 @@ class TelescopeBridge : public IDeviceBridge
         void sendResponseStatus(httplib::Response &res, bool success,
                                 const std::string &errorMessage = "");
 
+        // ASCOM error numbers (Alpaca API Reference, "Alpaca Error Numbers")
+        static constexpr int ASCOM_NOT_IMPLEMENTED = 0x400;
+        static constexpr int ASCOM_INVALID_VALUE   = 0x401;
+        static constexpr int ASCOM_PARKED          = 0x408;
+
+        // An error with a specific ASCOM error number
+        void sendResponseError(httplib::Response &res, int errorNumber, const std::string &errorMessage);
+
+        // Whether the mount reports that it is parked
+        bool isParked() const;
+
 
         // Note: Implementation is split between telescope_bridge_base.cpp and telescope_bridge_handlers.cpp
 

@@ -76,6 +76,11 @@ back to 0: the tracking state, mode and custom rates the mount had before the fi
 that saved state meanwhile, and `Slewing` is true. A rate that reverses an axis is sent through 0, as INDI's
 telescope base class refuses to reverse a custom rate while tracking. `AbortSlew` stops the axes.
 
+`MoveAxis` answers with ASCOM's error numbers: `InvalidValue` (0x401) for a rate outside `AxisRates` or a bad axis,
+`NotImplemented` (0x400) for the tertiary axis (`CanMoveAxis` is false for it), and `Parked` (0x408) while the mount
+is parked, as does `AbortSlew`. `Tracking` reads back a requested tracking state, or the one `MoveAxis` restores,
+at once; a driver that refuses it sets it back.
+
 On an equatorial mount the custom rates are the RA and Dec axes' rates (`TRACKRATE_SIDEREAL` on RA follows the stars,
 0 stands still). Drivers that steer an Alt-Az mount's axes with custom rates, such as Celestron GPS, take the azimuth
 rate in `TRACK_RATE_RA` and the altitude rate in `TRACK_RATE_DE`.
