@@ -62,6 +62,28 @@ An INDI device is served as one Alpaca device for each supported interface its d
 port, such as OnStep, is served as an Alpaca `telescope` and an Alpaca `focuser`. Alpaca numbers devices from 0
 within each device type.
 
+### Telescopes: MoveAxis
+
+`MoveAxis` moves the primary and secondary axes at a signed rate in degrees per second. How depends on the driver:
+
+| Driver | `MoveAxis` | `AxisRates` |
+|---|---|---|
+| Has custom tracking (`TELESCOPE_TRACK_RATE` and `TRACK_CUSTOM`) | the exact rate, as a custom tracking rate: primary axis in `TRACK_RATE_RA`, secondary in `TRACK_RATE_DE` (arcsec/s) | 0 to the `TELESCOPE_TRACK_RATE` limit |
+| Otherwise | `TELESCOPE_MOTION_WE` / `TELESCOPE_MOTION_NS` at the nearest `TELESCOPE_SLEW_RATE` preset | 0.00418 to 3.344 deg/s |
+
+With custom tracking, as ASCOM specifies, tracking is suspended while an axis moves and restored when both axes are
+back to 0: the tracking state, mode and custom rates the mount had before the first `MoveAxis`. `Tracking` reports
+that saved state meanwhile, and `Slewing` is true. A rate that reverses an axis is sent through 0, as INDI's
+telescope base class refuses to reverse a custom rate while tracking. `AbortSlew` stops the axes.
+
+On an equatorial mount the custom rates are the RA and Dec axes' rates (`TRACKRATE_SIDEREAL` on RA follows the stars,
+0 stands still). Drivers that steer an Alt-Az mount's axes with custom rates, such as Celestron GPS, take the azimuth
+rate in `TRACK_RATE_RA` and the altitude rate in `TRACK_RATE_DE`.
+
+`Altitude`, `Azimuth`, `RightAscension` and `Declination` are the driver's last reported values, so they are as old
+as its polling period (often 1 s). Clients that steer with `MoveAxis` from these positions, such as a tracking
+loop, need a shorter `POLLING_PERIOD` on the driver.
+
 ### Focusers
 
 Focusers are served as ASCOM Alpaca focusers (IFocuserV3), from the standard INDI focuser properties:

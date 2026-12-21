@@ -25,8 +25,10 @@
 #include "telescope_bridge.h"
 #include "indilogger.h"
 #include "device_manager.h"
+#include "indimacros.h"
 
 #include <httplib.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <sstream>
@@ -244,8 +246,25 @@ void TelescopeBridge::handleCanSlew(const httplib::Request &req, httplib::Respon
 
 void TelescopeBridge::handleCanMoveAxis(const httplib::Request &req, httplib::Response &res)
 {
-    INDI_UNUSED(req);
-    sendResponseValue(res, m_Device.getProperty("EQUATORIAL_EOD_COORD").isValid());
+    auto axisIt = req.params.find("Axis");
+    int axis = -1;
+    try
+    {
+        if (axisIt != req.params.end())
+            axis = std::stoi(axisIt->second);
+    }
+    catch (const std::exception &)
+    {
+    }
+    if (axis < 0 || axis > 2)
+    {
+        sendResponseValue(res, false, false, "Invalid Axis value. Must be 0, 1 or 2");
+        return;
+    }
+    // The primary and secondary axes move with custom tracking rates or, failing that, with the motion switches
+    bool can = axis < 2 && (canMoveAxisAtRate() || (axis == 0 ? m_Device.getSwitch("TELESCOPE_MOTION_WE") :
+                                                    m_Device.getSwitch("TELESCOPE_MOTION_NS")));
+    sendResponseValue(res, can);
 }
 
 void TelescopeBridge::handleCanSlewAsync(const httplib::Request &req, httplib::Response &res)
@@ -304,13 +323,28 @@ void TelescopeBridge::handleSideOfPier(const httplib::Request &req, httplib::Res
 void TelescopeBridge::handleSlewing(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
+    // ASCOM: Slewing is also true while MoveAxis moves an axis
+    bool moveAxisActive;
+    {
+        std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+        moveAxisActive = m_MoveAxisActive;
+    }
     std::lock_guard<std::mutex> lock(m_Mutex);
-    sendResponseValue(res, m_IsSlewing);
+    sendResponseValue(res, m_IsSlewing || moveAxisActive);
 }
 
 void TelescopeBridge::handleTracking(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
+    // While MoveAxis uses custom tracking, report the tracking state it will restore
+    {
+        std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+        if (m_MoveAxisActive)
+        {
+            sendResponseValue(res, m_SavedTracking);
+            return;
+        }
+    }
     std::lock_guard<std::mutex> lock(m_Mutex);
     sendResponseValue(res, m_IsTracking);
 }
@@ -326,6 +360,16 @@ void TelescopeBridge::handleAtPark(const httplib::Request &req, httplib::Respons
 void TelescopeBridge::handleAbortSlew(const httplib::Request &req, httplib::Response &res)
 {
     INDI_UNUSED(req);
+    // AbortSlew also stops MoveAxis. With custom tracking, stopping the axes restores the mount's tracking.
+    {
+        std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+        if (m_MoveAxisActive)
+        {
+            stopMoveAxis();
+            sendResponseStatus(res, true);
+            return;
+        }
+    }
     bool success = false;
     auto abortSw = m_Device.getSwitch("TELESCOPE_ABORT_MOTION");
     if (abortSw)
@@ -549,7 +593,8 @@ void TelescopeBridge::handlePulseGuide(const httplib::Request &req, httplib::Res
 
 void TelescopeBridge::handleMoveAxis(const httplib::Request &req, httplib::Response &res)
 {
-    bool success = false;
+    int axis;
+    double rate;
     try
     {
         // Parse form-urlencoded data from request body
@@ -564,9 +609,48 @@ void TelescopeBridge::handleMoveAxis(const httplib::Request &req, httplib::Respo
         }
 
         // Convert values
-        int axis = std::stoi(formData["Axis"]);
-        double rate = std::stod(formData["Rate"]);
+        axis = std::stoi(formData["Axis"]);
+        rate = std::stod(formData["Rate"]);
+    }
+    catch (const std::exception &e)
+    {
+        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_ERROR, "Failed to parse MoveAxis request: %s", e.what());
+        sendResponseStatus(res, false, "Invalid Axis or Rate parameter");
+        return;
+    }
 
+    if (axis < 0 || axis > 1 || !std::isfinite(rate))
+    {
+        sendResponseStatus(res, false, axis == 2 ? "The tertiary axis can not be moved" :
+                           "Invalid Axis or Rate value");
+        return;
+    }
+
+    // Drivers with custom tracking rates move the axis at exactly the requested rate
+    if (canMoveAxisAtRate())
+    {
+        double limit = maxMoveAxisRate(axis);
+        if (std::fabs(rate) > limit)
+        {
+            sendResponseStatus(res, false, "Rate " + std::to_string(rate) + " deg/s is outside the axis rates (at most " +
+                               std::to_string(limit) + " deg/s)");
+            return;
+        }
+        bool success = moveAxisAtRate(axis, rate);
+        sendResponseStatus(res, success, success ? "" : "Failed to move axis");
+        return;
+    }
+
+    bool success = false;
+    moveAxisWithMotion(axis, rate, success);
+    sendResponseStatus(res, success, success ? "" : "Failed to move axis");
+}
+
+// Without custom tracking rates: the motion switches, at the slew rate preset nearest to the rate
+void TelescopeBridge::moveAxisWithMotion(int axis, double rate, bool &success)
+{
+    try
+    {
         // Get the slew rate property
         auto slewRateSP = m_Device.getSwitch("TELESCOPE_SLEW_RATE");
 
@@ -724,10 +808,8 @@ void TelescopeBridge::handleMoveAxis(const httplib::Request &req, httplib::Respo
     }
     catch (const std::exception &e)
     {
-        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_ERROR, "Failed to parse MoveAxis request: %s", e.what());
+        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_ERROR, "Failed to move axis: %s", e.what());
     }
-
-    sendResponseStatus(res, success, success ? "" : "Failed to move axis");
 }
 
 void TelescopeBridge::handleAxisRates(const httplib::Request &req, httplib::Response &res)
@@ -745,15 +827,34 @@ void TelescopeBridge::handleAxisRates(const httplib::Request &req, httplib::Resp
         // Convert Axis value to int
         int axis = std::stoi(axisIt->second);
 
-        // Validate axis value (0 = Primary/RA/AZ, 1 = Secondary/DEC/ALT)
-        if (axis < 0 || axis > 1)
+        // Validate axis value (0 = Primary/RA/AZ, 1 = Secondary/DEC/ALT, 2 = Tertiary)
+        if (axis < 0 || axis > 2)
         {
-            sendResponseValue(res, json::array(), false, "Invalid Axis value. Must be 0 (Primary/RA/AZ) or 1 (Secondary/DEC/ALT)");
+            sendResponseValue(res, json::array(), false, "Invalid Axis value. Must be 0 (Primary/RA/AZ), 1 (Secondary/DEC/ALT) or 2 (Tertiary)");
             return;
         }
 
         // Create a JSON array of rate objects
         json ratesArray = json::array();
+
+        // The tertiary axis can't move
+        if (axis == 2)
+        {
+            sendResponseValue(res, ratesArray);
+            return;
+        }
+
+        // With custom tracking rates, any rate up to the driver's track rate limit
+        if (canMoveAxisAtRate())
+        {
+            ratesArray.push_back(
+            {
+                {"Minimum", 0.0},
+                {"Maximum", maxMoveAxisRate(axis)}
+            });
+            sendResponseValue(res, ratesArray);
+            return;
+        }
 
         // 1x to 800x sidereal
         // hardcoded for now
@@ -1095,4 +1196,183 @@ void TelescopeBridge::handleSiteElevation(const httplib::Request &req, httplib::
         }
         sendResponseValue(res, elevation);
     }
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// MoveAxis through custom tracking
+//
+// Drivers that take signed custom tracking rates (TELESCOPE_TRACK_RATE in arcsec/s, used with TRACK_CUSTOM) can move
+// each axis at any rate. MoveAxis then sets the primary axis' rate in TRACK_RATE_RA and the secondary axis' in
+// TRACK_RATE_DE, with custom tracking on. On an equatorial mount these are the RA and Dec axes' rates (custom
+// tracking at TRACKRATE_SIDEREAL on RA follows the stars, at 0 the axis stands still). Drivers that steer an Alt-Az
+// mount's axes with these rates (e.g. Celestron GPS) take the azimuth rate in TRACK_RATE_RA and the altitude rate in
+// TRACK_RATE_DE.
+//
+// As ASCOM specifies, tracking is suspended while an axis moves: the first MoveAxis saves the mount's tracking state,
+// mode and custom rates, an axis moved back to 0 goes back to its tracking rate, and when both axes are at 0 the
+// saved tracking is restored. A rate that reverses an axis is sent through 0, because INDI's telescope base class
+// refuses to reverse a custom rate while tracking.
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+bool TelescopeBridge::canMoveAxisAtRate() const
+{
+    auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+    auto trackMode = m_Device.getSwitch("TELESCOPE_TRACK_MODE");
+    auto trackState = m_Device.getSwitch("TELESCOPE_TRACK_STATE");
+    return trackRate && trackMode && trackState &&
+           trackRate.findWidgetByName("TRACK_RATE_RA") && trackRate.findWidgetByName("TRACK_RATE_DE") &&
+           trackMode.findWidgetByName("TRACK_CUSTOM") && trackState.findWidgetByName("TRACK_ON") &&
+           trackState.findWidgetByName("TRACK_OFF");
+}
+
+// The largest rate an axis can move at in both directions, in deg/s: the driver's limits for the custom rate
+double TelescopeBridge::maxMoveAxisRate(int axis) const
+{
+    auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+    auto rate = trackRate ? trackRate.findWidgetByName(axis == 0 ? "TRACK_RATE_RA" : "TRACK_RATE_DE") : nullptr;
+    if (rate == nullptr || rate->getMax() <= rate->getMin())
+        return 0;
+    return std::min(std::fabs(rate->getMin()), std::fabs(rate->getMax())) / 3600.0;
+}
+
+// The rate of an axis that MoveAxis doesn't move, in arcsec/s: the rate it tracked at before
+double TelescopeBridge::restingTrackRate(int axis) const
+{
+    if (!m_SavedTracking)
+        return 0;
+    if (m_SavedCustomMode)
+        return m_SavedTrackRate[axis];
+    // Tracking at a standard rate: an equatorial mount's RA axis turns at the sidereal rate. On an Alt-Az mount the
+    // axes' tracking rates change with the position; the axis not moved stands still.
+    auto mountType = m_Device.getSwitch("TELESCOPE_MOUNT_TYPE");
+    auto onType = mountType ? mountType.findOnSwitch() : nullptr;
+    bool altAz = onType != nullptr && onType->isNameMatch("ALTAZ");
+    return (axis == 0 && !altAz) ? TRACKRATE_SIDEREAL : 0;
+}
+
+void TelescopeBridge::sendTrackRates(double ra, double de)
+{
+    auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+    trackRate.findWidgetByName("TRACK_RATE_RA")->setValue(ra);
+    trackRate.findWidgetByName("TRACK_RATE_DE")->setValue(de);
+    requestNewNumber(trackRate);
+}
+
+// Custom tracking at these rates (arcsec/s, RA then DE), with custom tracking mode and tracking switched on if needed
+void TelescopeBridge::sendCustomTrackRates(const double rates[2])
+{
+    auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+    auto trackMode = m_Device.getSwitch("TELESCOPE_TRACK_MODE");
+    auto trackState = m_Device.getSwitch("TELESCOPE_TRACK_STATE");
+    auto custom = trackMode.findWidgetByName("TRACK_CUSTOM");
+    bool tracking = trackState.findWidgetByName("TRACK_ON")->getState() == ISS_ON;
+    bool customMode = custom->getState() == ISS_ON;
+
+    if (tracking && customMode)
+    {
+        // The base class refuses to reverse a rate while tracking: stop a reversing axis first. The driver handles
+        // the two requests in order.
+        double current[2] = {trackRate.findWidgetByName("TRACK_RATE_RA")->getValue(),
+                             trackRate.findWidgetByName("TRACK_RATE_DE")->getValue()
+                            };
+        bool reverse[2] = {current[0] * rates[0] < 0, current[1] * rates[1] < 0};
+        if (reverse[0] || reverse[1])
+            sendTrackRates(reverse[0] ? 0 : rates[0], reverse[1] ? 0 : rates[1]);
+        sendTrackRates(rates[0], rates[1]);
+        return;
+    }
+
+    // Not tracking at custom rates yet: the base class keeps the rates for when it does
+    sendTrackRates(rates[0], rates[1]);
+    if (!customMode)
+    {
+        trackMode.reset();
+        custom->setState(ISS_ON);
+        requestNewSwitch(trackMode);
+    }
+    if (!tracking)
+    {
+        trackState.reset();
+        trackState.findWidgetByName("TRACK_ON")->setState(ISS_ON);
+        requestNewSwitch(trackState);
+    }
+}
+
+bool TelescopeBridge::moveAxisAtRate(int axis, double rate)
+{
+    std::lock_guard<std::mutex> lock(m_MoveAxisMutex);
+
+    if (!m_MoveAxisActive)
+    {
+        // Nothing to stop
+        if (rate == 0)
+            return true;
+
+        // Save the tracking to restore when both axes are back to 0
+        auto trackRate = m_Device.getNumber("TELESCOPE_TRACK_RATE");
+        auto trackMode = m_Device.getSwitch("TELESCOPE_TRACK_MODE");
+        auto trackState = m_Device.getSwitch("TELESCOPE_TRACK_STATE");
+        m_SavedTracking = trackState.findWidgetByName("TRACK_ON")->getState() == ISS_ON;
+        m_SavedTrackMode = trackMode.findOnSwitchIndex();
+        m_SavedCustomMode = trackMode.findWidgetByName("TRACK_CUSTOM")->getState() == ISS_ON;
+        m_SavedTrackRate[0] = trackRate.findWidgetByName("TRACK_RATE_RA")->getValue();
+        m_SavedTrackRate[1] = trackRate.findWidgetByName("TRACK_RATE_DE")->getValue();
+        m_MoveAxisRate[0] = m_MoveAxisRate[1] = 0;
+        m_MoveAxisActive = true;
+        DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG,
+                     "MoveAxis with custom tracking; saved tracking %s, mode %d, rates %f, %f arcsec/s",
+                     m_SavedTracking ? "on" : "off", m_SavedTrackMode, m_SavedTrackRate[0], m_SavedTrackRate[1]);
+    }
+
+    m_MoveAxisRate[axis] = rate;
+    if (m_MoveAxisRate[0] == 0 && m_MoveAxisRate[1] == 0)
+    {
+        stopMoveAxis();
+        return true;
+    }
+
+    double rates[2];
+    for (int i = 0; i < 2; i++)
+        rates[i] = m_MoveAxisRate[i] != 0 ? m_MoveAxisRate[i] * 3600.0 : restingTrackRate(i);
+    DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG, "MoveAxis %d at %f deg/s: custom rates %f, %f arcsec/s",
+                 axis, rate, rates[0], rates[1]);
+    sendCustomTrackRates(rates);
+    return true;
+}
+
+// Both axes back to 0: restore the tracking saved by the first MoveAxis. Called with m_MoveAxisMutex held.
+void TelescopeBridge::stopMoveAxis()
+{
+    m_MoveAxisActive = false;
+    m_MoveAxisRate[0] = m_MoveAxisRate[1] = 0;
+
+    auto trackMode = m_Device.getSwitch("TELESCOPE_TRACK_MODE");
+    auto trackState = m_Device.getSwitch("TELESCOPE_TRACK_STATE");
+    DEBUGFDEVICE(m_Device.getDeviceName(), INDI::Logger::DBG_DEBUG,
+                 "MoveAxis stopped; restoring tracking %s, mode %d, rates %f, %f arcsec/s",
+                 m_SavedTracking ? "on" : "off", m_SavedTrackMode, m_SavedTrackRate[0], m_SavedTrackRate[1]);
+
+    if (m_SavedTracking && m_SavedCustomMode)
+    {
+        // Back to the custom rates it tracked at
+        sendCustomTrackRates(m_SavedTrackRate);
+        return;
+    }
+
+    if (!m_SavedTracking)
+    {
+        // Stop, then put back the rates and mode it had
+        trackState.reset();
+        trackState.findWidgetByName("TRACK_OFF")->setState(ISS_ON);
+        requestNewSwitch(trackState);
+    }
+    // Switching the mode while tracking makes the mount track at that mode's rate. The custom rates are only kept.
+    if (m_SavedTrackMode >= 0 && m_SavedTrackMode < static_cast<int>(trackMode.count()) &&
+            trackMode.findOnSwitchIndex() != m_SavedTrackMode)
+    {
+        trackMode.reset();
+        trackMode[m_SavedTrackMode].setState(ISS_ON);
+        requestNewSwitch(trackMode);
+    }
+    sendTrackRates(m_SavedTrackRate[0], m_SavedTrackRate[1]);
 }

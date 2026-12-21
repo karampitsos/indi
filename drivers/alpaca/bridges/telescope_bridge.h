@@ -138,6 +138,16 @@ class TelescopeBridge : public IDeviceBridge
 
         // Helper methods
         // These methods should be implemented by the AlpacaClient
+        // MoveAxis at a signed rate through custom tracking (see handleMoveAxis)
+        bool canMoveAxisAtRate() const;
+        double maxMoveAxisRate(int axis) const;
+        bool moveAxisAtRate(int axis, double rate);
+        void moveAxisWithMotion(int axis, double rate, bool &success);
+        void stopMoveAxis();
+        double restingTrackRate(int axis) const;
+        void sendCustomTrackRates(const double rates[2]);
+        void sendTrackRates(double ra, double de);
+
         void requestNewNumber(const INDI::PropertyNumber &numberProperty);
         void requestNewSwitch(const INDI::PropertySwitch &switchProperty);
 
@@ -176,4 +186,15 @@ class TelescopeBridge : public IDeviceBridge
 
         // Thread safety
         std::mutex m_Mutex;
+
+        // MoveAxis through custom tracking: the rate of each axis (deg/s, 0 = not moved; axis 0 = primary =
+        // TRACK_RATE_RA, axis 1 = secondary = TRACK_RATE_DE) and the tracking the mount had before, restored when
+        // both axes are back to 0.
+        std::mutex m_MoveAxisMutex;
+        bool m_MoveAxisActive {false};
+        double m_MoveAxisRate[2] {0, 0};
+        bool m_SavedTracking {false};
+        int m_SavedTrackMode {-1};
+        bool m_SavedCustomMode {false};
+        double m_SavedTrackRate[2] {0, 0};
 };
